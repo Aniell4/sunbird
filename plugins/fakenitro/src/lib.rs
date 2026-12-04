@@ -1121,7 +1121,14 @@ fn apply_user(account: &Account) {
    };
    let switched = STATE.with_borrow_mut(|state| {
       let switched = state.user.is_some_and(|previous| previous != user);
-      state.premium = match state.real_premium.or(account.premium_type) {
+      // A switch starts from the incoming payload; the saved tier belongs to
+      // the previous account.
+      let real_premium = if switched {
+         account.premium_type
+      } else {
+         state.real_premium.or(account.premium_type)
+      };
+      state.premium = match real_premium {
          Some(tier) => Some(tier),
          None if switched => Some(0),
          None => state.premium.or(Some(0)),
@@ -1132,6 +1139,7 @@ fn apply_user(account: &Account) {
          let base_user = state.base_user.take().filter(|&(id, _)| id == user);
          *state = State {
             premium: state.premium,
+            real_premium,
             user: state.user,
             settle_by: now() + SETTLE_MS,
             loaded_at: now(),
@@ -1356,6 +1364,10 @@ async fn sync_perks(appearance: bool) {
       return;
    };
    if appearance {
+      // The toggle can be flipped after READY, when the cached snapshot still
+      // has the real tier; a synthetic update skips the rewrite that adds it.
+      user.set("premium_type", "2");
+      user.set("premium_tier", "2");
       grant_perks(&user);
    }
    if let Err(err) = enqueue(Event::UserUpdate.name(), &user.to_text()) {
