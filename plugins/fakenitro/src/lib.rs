@@ -318,6 +318,9 @@ struct State {
    /// The real tier before any spoofing, from the app's cache. None until the
    /// account has synced there once.
    premium:          Option<u64>,
+   /// The tier the network reported, which spoofed payloads would otherwise
+   /// overwrite with their cosmetic value.
+   real_premium:     Option<u64>,
    user:             Option<u64>,
    settle_by:        u64,
    loaded_guilds:    Option<usize>,
@@ -1118,7 +1121,7 @@ fn apply_user(account: &Account) {
    };
    let switched = STATE.with_borrow_mut(|state| {
       let switched = state.user.is_some_and(|previous| previous != user);
-      state.premium = match account.premium_type {
+      state.premium = match state.real_premium.or(account.premium_type) {
          Some(tier) => Some(tier),
          None if switched => Some(0),
          None => state.premium.or(Some(0)),
@@ -1168,27 +1171,18 @@ async fn read_tier() {
    let query = "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me'";
    match sql(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
-         let cached = rows
+         let account = rows
             .rows
             .first()
             .and_then(|row| row.first())
             .and_then(cell_text)
-            .map(str::to_owned);
-         let cached = match cached {
-            Some(text) if Options::load().appearance => {
-               let Some(user) = Value::parse(&text) else {
-                  return;
-               };
-               patch_user(&user, true);
-               let patched = user.to_text();
-               save_cached_user(&patched).await;
-               Some(patched)
-            },
-            other => other,
-         };
-         let account = cached
-            .as_deref()
-            .inspect(|text| remember_cached_user(text))
+            .inspect(|&text| remember_cached_user(text))
+            .inspect(|text| {
+               if let Some(premium) = Account::parse(text).and_then(|account| account.premium_type)
+               {
+                  STATE.with_borrow_mut(|state| state.real_premium = Some(premium));
+               }
+            })
             .and_then(Account::parse);
          match account {
             Some(account) => apply_user(&account),
@@ -1305,30 +1299,26 @@ fn grant_perks(user: &Value) -> bool {
 
 /// Remembers `user` as the account's own, then grants it the perks when on.
 fn patch_user(user: &Value, appearance: bool) {
-   if appearance {
-      // Mobile gates the App Icon page on a premium user too, not only on perk
-      // 27, so advertise a plan while the setting is on.
-      user.set("premium_type", "2");
-      user.set("premium_tier", "2");
-      grant_perks(user);
+   if let Some(real) = user
+      .get("premium_type")
+      .and_then(|premium| premium.unsigned())
+   {
+      STATE.with_borrow_mut(|state| state.real_premium = Some(real));
    }
+   // Captured before spoofing, so turning the setting off hands the app the
+   // real user back.
    if let Some(id) = user.get("id").and_then(|id| id.unsigned())
       && user.get("perks").is_some()
    {
       let text = user.to_text();
       STATE.with_borrow_mut(|state| state.base_user = Some((id, text)));
    }
-}
-
-/// Writes the patched user back to the row the mobile store loads at startup.
-async fn save_cached_user(text: &str) {
-   if let Err(err) = sql(
-      "UPDATE meta SET v = ? WHERE k = 'me'".to_owned(),
-      vec![text.to_owned()],
-   )
-   .await
-   {
-      write(Level::Warn, &format!("saving the cached user: {err}"));
+   if appearance {
+      // Mobile gates the App Icon page on a premium user too, not only on perk
+      // 27, so advertise a plan while the setting is on.
+      user.set("premium_type", "2");
+      user.set("premium_tier", "2");
+      grant_perks(user);
    }
 }
 
@@ -1367,7 +1357,6 @@ async fn sync_perks(appearance: bool) {
    };
    if appearance {
       grant_perks(&user);
-      save_cached_user(&user.to_text()).await;
    }
    if let Err(err) = enqueue(Event::UserUpdate.name(), &user.to_text()) {
       write(Level::Warn, &format!("syncing perks: {}", err.name()));
