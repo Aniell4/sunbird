@@ -1168,12 +1168,27 @@ async fn read_tier() {
    let query = "SELECT CAST(v AS TEXT) FROM meta WHERE k = 'me'";
    match sql(query.to_owned(), Vec::new()).await {
       Ok(rows) => {
-         let account = rows
+         let cached = rows
             .rows
             .first()
             .and_then(|row| row.first())
             .and_then(cell_text)
-            .inspect(|&text| remember_cached_user(text))
+            .map(str::to_owned);
+         let cached = match cached {
+            Some(text) if Options::load().appearance => {
+               let Some(user) = Value::parse(&text) else {
+                  return;
+               };
+               patch_user(&user, true);
+               let patched = user.to_text();
+               save_cached_user(&patched).await;
+               Some(patched)
+            },
+            other => other,
+         };
+         let account = cached
+            .as_deref()
+            .inspect(|text| remember_cached_user(text))
             .and_then(Account::parse);
          match account {
             Some(account) => apply_user(&account),
@@ -1279,7 +1294,7 @@ fn grant_perks(user: &Value) -> bool {
       }
    }
    if grew && let Some(word) = first {
-      let rest = items.iter().skip(1).map(Value::to_text);
+      let rest = items.iter().skip(1).map(|value| value.to_text());
       let list = std::iter::once(word.to_string())
          .chain(rest)
          .collect::<Vec<_>>();
@@ -1290,14 +1305,30 @@ fn grant_perks(user: &Value) -> bool {
 
 /// Remembers `user` as the account's own, then grants it the perks when on.
 fn patch_user(user: &Value, appearance: bool) {
+   if appearance {
+      // Mobile gates the App Icon page on a premium user too, not only on perk
+      // 27, so advertise a plan while the setting is on.
+      user.set("premium_type", "2");
+      user.set("premium_tier", "2");
+      grant_perks(user);
+   }
    if let Some(id) = user.get("id").and_then(|id| id.unsigned())
       && user.get("perks").is_some()
    {
       let text = user.to_text();
       STATE.with_borrow_mut(|state| state.base_user = Some((id, text)));
    }
-   if appearance {
-      grant_perks(user);
+}
+
+/// Writes the patched user back to the row the mobile store loads at startup.
+async fn save_cached_user(text: &str) {
+   if let Err(err) = sql(
+      "UPDATE meta SET v = ? WHERE k = 'me'".to_owned(),
+      vec![text.to_owned()],
+   )
+   .await
+   {
+      write(Level::Warn, &format!("saving the cached user: {err}"));
    }
 }
 
@@ -1336,6 +1367,7 @@ async fn sync_perks(appearance: bool) {
    };
    if appearance {
       grant_perks(&user);
+      save_cached_user(&user.to_text()).await;
    }
    if let Err(err) = enqueue(Event::UserUpdate.name(), &user.to_text()) {
       write(Level::Warn, &format!("syncing perks: {}", err.name()));
@@ -1594,7 +1626,7 @@ struct Fakenitro;
    grants: [rewrite, discord_write, messages],
    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
-   version: "0.7.3",
+   version: "0.7.4",
    author: "mantikafasi",
 )]
 impl Plugin for Fakenitro {
