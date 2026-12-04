@@ -318,9 +318,9 @@ struct State {
    /// The real tier before any spoofing, from the app's cache. None until the
    /// account has synced there once.
    premium:          Option<u64>,
-   /// The tier the network reported, which spoofed payloads would otherwise
-   /// overwrite with their cosmetic value.
-   real_premium:     Option<u64>,
+   /// The tier the network reported for that account, which spoofed payloads
+   /// would otherwise overwrite with their cosmetic value.
+   real_premium:     Option<(u64, u64)>,
    user:             Option<u64>,
    settle_by:        u64,
    loaded_guilds:    Option<usize>,
@@ -1121,13 +1121,13 @@ fn apply_user(account: &Account) {
    };
    let switched = STATE.with_borrow_mut(|state| {
       let switched = state.user.is_some_and(|previous| previous != user);
-      // A switch starts from the incoming payload; the saved tier belongs to
-      // the previous account.
-      let real_premium = if switched {
-         account.premium_type
-      } else {
-         state.real_premium.or(account.premium_type)
-      };
+      // Only the tier recorded for this account counts, so a switch cannot
+      // take the previous account's tier.
+      let real_premium = state
+         .real_premium
+         .filter(|&(id, _)| id == user)
+         .map(|(_, tier)| tier)
+         .or(account.premium_type);
       state.premium = match real_premium {
          Some(tier) => Some(tier),
          None if switched => Some(0),
@@ -1139,7 +1139,7 @@ fn apply_user(account: &Account) {
          let base_user = state.base_user.take().filter(|&(id, _)| id == user);
          *state = State {
             premium: state.premium,
-            real_premium,
+            real_premium: real_premium.map(|tier| (user, tier)),
             user: state.user,
             settle_by: now() + SETTLE_MS,
             loaded_at: now(),
@@ -1188,7 +1188,9 @@ async fn read_tier() {
             .inspect(|text| {
                if let Some(premium) = Account::parse(text).and_then(|account| account.premium_type)
                {
-                  STATE.with_borrow_mut(|state| state.real_premium = Some(premium));
+                  if let Some(id) = Account::parse(text).and_then(|account| account.id) {
+                     STATE.with_borrow_mut(|state| state.real_premium = Some((id, premium)));
+                  }
                }
             })
             .and_then(Account::parse);
@@ -1307,15 +1309,17 @@ fn grant_perks(user: &Value) -> bool {
 
 /// Remembers `user` as the account's own, then grants it the perks when on.
 fn patch_user(user: &Value, appearance: bool) {
+   let id = user.get("id").and_then(|id| id.unsigned());
    if let Some(real) = user
       .get("premium_type")
       .and_then(|premium| premium.unsigned())
+      && let Some(id) = id
    {
-      STATE.with_borrow_mut(|state| state.real_premium = Some(real));
+      STATE.with_borrow_mut(|state| state.real_premium = Some((id, real)));
    }
    // Captured before spoofing, so turning the setting off hands the app the
    // real user back.
-   if let Some(id) = user.get("id").and_then(|id| id.unsigned())
+   if let Some(id) = id
       && user.get("perks").is_some()
    {
       let text = user.to_text();
